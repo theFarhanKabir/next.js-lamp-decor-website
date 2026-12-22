@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { config, hasSupabaseAdmin, hasSupabaseAuth } from "./config.mjs";
 import { uploadOptimizedImage, optimizeImage } from "./images.mjs";
 import { getPublicClient, getServiceClient, requireAdmin, requireUser, verifyAccessToken } from "./supabase.mjs";
@@ -359,21 +359,29 @@ function validImageVariants(variants) {
   return Array.isArray(variants) && variants.length <= 3 && variants.every((variant) => variant && Number.isInteger(variant.width) && variant.width > 0 && variant.width <= 1600 && Number.isInteger(variant.height) && variant.height > 0 && variant.height <= 1600 && imageHttpUrl(variant.url) && typeof variant.storagePath === "string" && variant.storagePath.length <= 500);
 }
 
+function validImagePosition(position) {
+  return position == null || ["center", "top", "top right", "right", "bottom right", "bottom", "bottom left", "left", "top left"].includes(position);
+}
+
+function validImageCrop(crop) {
+  return crop == null || (crop && Number.isFinite(crop.x) && crop.x >= 0 && crop.x <= 100 && Number.isFinite(crop.y) && crop.y >= 0 && crop.y <= 100 && Number.isFinite(crop.zoom) && crop.zoom >= 1 && crop.zoom <= 3);
+}
+
 function validateHomepage(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Homepage content must be an object.");
   const { heroSlides, categories, hotDeals } = value;
   if (!Array.isArray(heroSlides) || heroSlides.length < 1 || heroSlides.length > 10) throw new HttpError(400, "Add between 1 and 10 hero slides.");
-  if (!Array.isArray(categories) || categories.length < 1 || categories.length > 12) throw new HttpError(400, "Add between 1 and 12 homepage categories.");
+  if (!Array.isArray(categories) || categories.length > 12) throw new HttpError(400, "A maximum of 12 homepage categories is supported.");
   if (!Array.isArray(hotDeals) || hotDeals.length > 30) throw new HttpError(400, "A maximum of 30 hot deals is supported.");
   const validText = (value, max) => typeof value === "string" && value.length <= max;
   for (const slide of heroSlides) {
-    if (!imageHttpUrl(slide?.image) || !validText(slide.alt, 250) || !validText(slide.eyebrow, 100) || !validText(slide.headline, 180) || !validText(slide.subtext, 400) || !validText(slide.ctaLabel, 80) || !validText(slide.categorySlug, 80) || typeof slide.active !== "boolean" || !validImageVariants(slide.imageVariants)) throw new HttpError(400, "A hero slide contains invalid text, link, or image data.");
+    if (!imageHttpUrl(slide?.image) || !validText(slide.alt, 250) || !validText(slide.eyebrow, 100) || !validText(slide.headline, 180) || !validText(slide.subtext, 400) || !validText(slide.ctaLabel, 80) || !validText(slide.categorySlug, 80) || typeof slide.active !== "boolean" || !validImageVariants(slide.imageVariants) || !validImagePosition(slide.imagePosition) || !validImageCrop(slide.imageCrop)) throw new HttpError(400, "A hero slide contains invalid text, link, or image data.");
   }
   for (const category of categories) {
-    if (!imageHttpUrl(category?.image) || !validText(category.alt, 250) || !validText(category.name, 80) || !category.name || !validText(category.slug, 80) || typeof category.active !== "boolean" || !validImageVariants(category.imageVariants)) throw new HttpError(400, "A homepage category contains invalid data.");
+    if ((category?.active && !imageHttpUrl(category?.image)) || (category?.image && !imageHttpUrl(category.image)) || !validText(category.alt, 250) || !validText(category.name, 80) || !category.name || !validText(category.slug, 80) || typeof category.active !== "boolean" || !validImageVariants(category.imageVariants) || !validImagePosition(category.imagePosition) || !validImageCrop(category.imageCrop)) throw new HttpError(400, "An active homepage category needs a valid image and all category cards need valid text and crop data.");
   }
   for (const deal of hotDeals) {
-    if (!imageHttpUrl(deal?.image) || !validText(deal.alt, 250) || !validText(deal.productId, 120) || !validText(deal.name, 120) || !validText(deal.category, 80) || !Number.isFinite(deal.price) || deal.price < 0 || !Number.isFinite(deal.was) || deal.was < deal.price || typeof deal.active !== "boolean" || !validImageVariants(deal.imageVariants)) throw new HttpError(400, "A hot deal contains invalid prices, copy, or image data.");
+    if (!imageHttpUrl(deal?.image) || !validText(deal.alt, 250) || !validText(deal.productId, 120) || !validText(deal.name, 120) || !validText(deal.category, 80) || !Number.isFinite(deal.price) || deal.price < 0 || !Number.isFinite(deal.was) || deal.was < deal.price || typeof deal.active !== "boolean" || !validImageVariants(deal.imageVariants) || !validImagePosition(deal.imagePosition) || !validImageCrop(deal.imageCrop)) throw new HttpError(400, "A hot deal contains invalid prices, copy, or image data.");
   }
 }
 
@@ -737,107 +745,8 @@ async function handleProfit(request, response, url) {
   send(response, 200, { year, months, totals: { ...totals, grossProfit: totals.missingCostItems ? null : totals.partialProfit } });
 }
 
-function getSslCommerzSettings() {
-  if (!config.sslcommerzStoreId || !config.sslcommerzStorePassword) {
-    throw new HttpError(503, "Online payments are not configured yet. The store administrator must add the SSLCOMMERZ merchant credentials on the server.");
-  }
-  if (config.sslcommerzStoreId.length > 30 || config.sslcommerzStorePassword.length > 30) {
-    throw new HttpError(503, "The SSLCOMMERZ credentials are not valid for this gateway configuration.");
-  }
-  let apiUrl;
-  let siteUrl;
-  try {
-    apiUrl = new URL(config.publicApiUrl);
-    siteUrl = new URL(config.publicSiteUrl);
-  } catch {
-    throw new HttpError(503, "Set PUBLIC_API_URL and PUBLIC_SITE_URL before enabling online payments.");
-  }
-  if (apiUrl.protocol !== "https:" || !config.publicSiteUrl || !["https:", "http:"].includes(siteUrl.protocol)
-      || apiUrl.username || apiUrl.password || siteUrl.username || siteUrl.password
-      || ["localhost", "127.0.0.1", "::1"].includes(apiUrl.hostname)) {
-    throw new HttpError(503, "SSLCOMMERZ callbacks require a public HTTPS backend URL and a valid storefront URL.");
-  }
-  apiUrl.pathname = apiUrl.pathname.replace(/\/+$/, "");
-  siteUrl.pathname = siteUrl.pathname.replace(/\/+$/, "");
-  const gatewayHost = config.sslcommerzLive ? "https://securepay.sslcommerz.com" : "https://sandbox.sslcommerz.com";
-  return { apiUrl, siteUrl, gatewayHost };
-}
-
-async function startSslCommerzSession({ settings, transactionId, order, saved, body, customerName, customerEmail, customerPhone, address, city, postalCode, items }) {
-  const callbackUrl = (type) => new URL(`/api/payments/sslcommerz/${type}`, settings.apiUrl).toString();
-  const parameters = new URLSearchParams({
-    store_id: config.sslcommerzStoreId,
-    store_passwd: config.sslcommerzStorePassword,
-    total_amount: Number(saved.total_bdt).toFixed(2),
-    currency: "BDT",
-    tran_id: transactionId,
-    success_url: callbackUrl("success"),
-    fail_url: callbackUrl("fail"),
-    cancel_url: callbackUrl("cancel"),
-    ipn_url: callbackUrl("ipn"),
-    multi_card_name: order.payment_method === "bkash" ? "bkash" : "visacard,mastercard",
-    product_name: items.map((item) => item.product_name).join(", ").slice(0, 255),
-    product_category: "home-decor",
-    product_profile: "physical-goods",
-    shipping_method: "YES",
-    num_of_item: String(items.reduce((sum, item) => sum + item.quantity, 0)),
-    cus_name: customerName.slice(0, 50),
-    cus_email: customerEmail.slice(0, 50),
-    cus_add1: address.slice(0, 50),
-    cus_city: city.slice(0, 50),
-    cus_postcode: postalCode.slice(0, 30),
-    cus_country: "Bangladesh",
-    cus_phone: customerPhone.slice(0, 20),
-    ship_name: customerName.slice(0, 50),
-    ship_add1: address.slice(0, 50),
-    ship_area: city.slice(0, 50),
-    ship_city: city.slice(0, 50),
-    ship_postcode: postalCode.slice(0, 50),
-    ship_country: "Bangladesh",
-  });
-  let providerResponse;
-  try {
-    providerResponse = await fetch(`${settings.gatewayHost}/gwprocess/v4/api.php`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: parameters,
-      signal: AbortSignal.timeout(20_000),
-    });
-  } catch {
-    throw new HttpError(502, `Your order CL-${saved.order_number} is saved as pending, but the payment gateway did not respond. Contact the store before retrying.`);
-  }
-  const responseBody = await providerResponse.json().catch(() => null);
-  const redirectUrl = typeof responseBody?.GatewayPageURL === "string" ? responseBody.GatewayPageURL : "";
-  let parsedRedirect;
-  try { parsedRedirect = new URL(redirectUrl); } catch { /* handled below */ }
-  if (!providerResponse.ok || responseBody?.status !== "SUCCESS" || !parsedRedirect
-      || parsedRedirect.protocol !== "https:"
-      || !["sandbox.sslcommerz.com", "securepay.sslcommerz.com"].includes(parsedRedirect.hostname)) {
-    console.error("SSLCOMMERZ session initiation failed:", responseBody?.failedreason ?? `HTTP ${providerResponse.status}`);
-    if (responseBody?.status === "FAILED") {
-      const service = getAdminDb();
-      const { error } = await service.rpc("close_store_payment", {
-        transaction_id: transactionId,
-        final_status: "failed",
-        validated_amount: Number(saved.total_bdt),
-        validated_currency: "BDT",
-      });
-      assertNoDbError(error, "The rejected payment could not be closed safely.");
-      throw new HttpError(502, "The payment provider rejected this checkout before a payment session was created. Your bag is saved; please review it and try again.");
-    }
-    throw new HttpError(502, `Your order CL-${saved.order_number} is saved as pending, but the payment session could not be started. Contact the store before retrying.`);
-  }
-  const service = getAdminDb();
-  const { error } = await service.from("payment_transactions")
-    .update({ gateway_session_key: typeof responseBody.sessionkey === "string" ? responseBody.sessionkey : null, updated_at: new Date().toISOString() })
-    .eq("provider_transaction_id", transactionId).eq("status", "pending");
-  if (error) console.error("SSLCOMMERZ session key could not be saved:", error.code ?? "unknown");
-  return parsedRedirect.toString();
-}
-
-async function handleCreateOrder(request, response, { onlinePayment = false } = {}) {
+async function handleCreateOrder(request, response) {
   const customerUser = await optionalCustomer(request);
-  const gatewaySettings = onlinePayment ? getSslCommerzSettings() : null;
   const service = getAdminDb();
   const body = await readJson(request);
   const customerName = text(body.customer?.name, "Full name", { min: 2, max: 120 });
@@ -849,10 +758,7 @@ async function handleCreateOrder(request, response, { onlinePayment = false } = 
   const city = text(body.shipping?.city, "City", { min: 2, max: 120 });
   const postalCode = text(body.shipping?.postalCode, "Postal code", { min: 2, max: 24 });
   const deliveryMethod = body.deliveryMethod === "express" ? "express" : body.deliveryMethod === "standard" ? "standard" : "";
-  const paymentMethod = ["bkash", "cod"].includes(body.paymentMethod) ? body.paymentMethod : "";
-  if (!deliveryMethod || !paymentMethod || (onlinePayment ? paymentMethod === "cod" : paymentMethod !== "cod")) {
-    throw new HttpError(400, onlinePayment ? "Choose bKash for online payment." : "Cash on delivery is the only payment method available on this order route.");
-  }
+  if (!deliveryMethod || body.paymentMethod !== "cod") throw new HttpError(400, "Cash on delivery is the only payment method available.");
   if (!Array.isArray(body.items) || body.items.length < 1 || body.items.length > 30) throw new HttpError(400, "Your order must contain between 1 and 30 items.");
 
   const customerId = customerUser?.id ?? null;
@@ -907,15 +813,13 @@ async function handleCreateOrder(request, response, { onlinePayment = false } = 
   });
   const subtotal = Math.round(items.reduce((sum, item) => sum + item.line_total_bdt, 0) * 100) / 100;
   const deliveryFee = deliveryMethod === "express" ? 1500 : 0;
-  const transactionId = onlinePayment ? `CL${randomBytes(13).toString("hex")}` : null;
   const order = {
     customer_id: customerId, customer_name: customerName, customer_email: customerEmail, customer_phone: customerPhone,
-    status: "pending", payment_status: "pending", payment_method: paymentMethod,
+    status: "pending", payment_status: "pending", payment_method: "cod",
     shipping_address: { address, city, postalCode, country: "Bangladesh", deliveryMethod },
     subtotal_bdt: subtotal, delivery_fee_bdt: deliveryFee,
     coupon_code: body.couponCode ? text(body.couponCode, "Coupon code", { min: 1, max: 64 }).trim().toUpperCase() : null,
     redeem_rewards: Boolean(customerId) && body.redeemRewards === true,
-    payment_transaction_id: transactionId,
     customer_note: text(body.customerNote ?? "", "Order note", { max: 1000, optional: true }) || null,
   };
   const { data: saved, error: orderError } = await service.rpc("create_store_order", {
@@ -931,7 +835,6 @@ async function handleCreateOrder(request, response, { onlinePayment = false } = 
     }
     if (/coupon/i.test(orderError.message ?? "")) throw new HttpError(409, orderError.message);
     if (/reward|sign in to redeem/i.test(orderError.message ?? "")) throw new HttpError(409, orderError.message);
-    if (/online payment totals/i.test(orderError.message ?? "")) throw new HttpError(400, orderError.message);
     assertNoDbError(orderError, "Your order could not be created.");
   }
   if (!saved || typeof saved.id !== "string" || saved.order_number == null) {
@@ -949,21 +852,6 @@ async function handleCreateOrder(request, response, { onlinePayment = false } = 
     rewardPointsRedeemed: Number(saved.reward_points_redeemed),
     status: "pending",
   };
-  if (onlinePayment) {
-    try {
-      result.redirectUrl = await startSslCommerzSession({
-        settings: gatewaySettings, transactionId, order, saved, body,
-        customerName, customerEmail, customerPhone, address, city, postalCode, items,
-      });
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      console.error("SSLCOMMERZ session could not be recorded:", error?.message ?? "unknown error");
-      throw new HttpError(502, `Your order ${result.orderNumber} is saved as pending, but the payment session could not be recorded. Contact the store before retrying.`);
-    }
-    result.transactionId = transactionId;
-    send(response, 201, result);
-    return;
-  }
   send(response, 201, result);
 }
 
@@ -980,13 +868,7 @@ async function handleOrders(request, response, method, url) {
     if (status && orderStatuses.has(status)) query = query.eq("status", status);
     const { data, error } = await query;
     assertNoDbError(error, "Could not load orders.");
-    const orderIds = (data ?? []).map((order) => order.id);
-    const { data: payments, error: paymentError } = orderIds.length
-      ? await auth.service.from("payment_transactions").select("order_id,status,risk_level").in("order_id", orderIds)
-      : { data: [], error: null };
-    assertNoDbError(paymentError, "Order payment status could not be loaded.");
-    const paymentByOrder = new Map((payments ?? []).map((payment) => [payment.order_id, payment]));
-    send(response, 200, { orders: (data ?? []).map((order) => ({ ...order, payment_transaction: paymentByOrder.get(order.id) ?? null })) });
+    send(response, 200, { orders: data ?? [] });
     return;
   }
   if (method === "DELETE") {
@@ -1166,7 +1048,7 @@ async function handleAdminSteadfast(request, response) {
   if (order.payment_method === "cod") {
     // COD can be handed to the courier while awaiting collection.
   } else if (order.payment_status !== "paid") {
-    throw new HttpError(409, "Online payment must be confirmed before creating the shipment.");
+    throw new HttpError(409, "Cash on delivery is the only supported payment method.");
   }
   const address = order.shipping_address ?? {};
   const recipientAddress = [address.address, address.city, address.postalCode].filter(Boolean).join(", ").trim();
@@ -1542,15 +1424,15 @@ async function handleAdminCoupons(request, response, method) {
   if (method === "DELETE") {
     if (typeof body.id !== "string" || !/^[0-9a-f-]{36}$/i.test(body.id)) throw new HttpError(400, "A valid coupon is required.");
     const [{ data: coupon, error: couponError }, { count: orderCount, error: orderError }] = await Promise.all([
-      auth.service.from("coupons").select("id,usage_count").eq("id", body.id).maybeSingle(),
+      auth.service.from("coupons").select("id,usage_count,is_active").eq("id", body.id).maybeSingle(),
       auth.service.from("orders").select("id", { count: "exact", head: true }).eq("coupon_id", body.id),
     ]);
     assertNoDbError(couponError ?? orderError, "Coupon usage could not be checked.");
     if (!coupon) throw new HttpError(404, "Coupon not found.");
-    if (coupon.usage_count || orderCount) throw new HttpError(409, "This coupon has redemption history. Deactivate it instead so order records remain intact.");
+    if ((coupon.usage_count || orderCount) && coupon.is_active) throw new HttpError(409, "Deactivate this used coupon before deleting it.");
     const { error } = await auth.service.from("coupons").delete().eq("id", body.id);
     assertNoDbError(error, "The coupon could not be deleted.");
-    send(response, 200, { ok: true, id: body.id });
+    send(response, 200, { ok: true, id: body.id, detachedOrderCount: orderCount ?? 0 });
     return;
   }
   throw new HttpError(405, "This method is not supported for coupons.");
@@ -1717,7 +1599,7 @@ function applyRateLimit(request) {
   const ip = forwardedIp || request.socket.remoteAddress || "unknown";
   const pathname = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`).pathname;
   const method = request.method ?? "GET";
-  const limits = pathname === "/api/orders" || pathname === "/api/payments/sslcommerz/init"
+  const limits = pathname === "/api/orders"
     ? { scope: "checkout", count: 12, windowMs: 10 * 60_000 }
     : pathname === "/api/custom-requests" && method === "POST"
       ? { scope: "custom-request", count: 8, windowMs: 10 * 60_000 }
@@ -1725,11 +1607,9 @@ function applyRateLimit(request) {
         ? { scope: "review", count: 10, windowMs: 60 * 60_000 }
         : pathname === "/api/coupons/validate"
           ? { scope: "coupon", count: 30, windowMs: 60_000 }
-          : pathname === "/api/payments/sslcommerz/status"
-            ? { scope: "payment-status", count: 60, windowMs: 60_000 }
-            : pathname.startsWith("/api/admin/")
-              ? { scope: "admin", count: 120, windowMs: 60_000 }
-              : { scope: "general", count: 180, windowMs: 60_000 };
+          : pathname.startsWith("/api/admin/")
+            ? { scope: "admin", count: 120, windowMs: 60_000 }
+            : { scope: "general", count: 180, windowMs: 60_000 };
   const key = `${ip}:${limits.scope}`;
   const now = Date.now();
   const existing = requestWindows.get(key);
@@ -1756,7 +1636,6 @@ function checkOrigin(request, response) {
   const origin = request.headers.origin;
   if (!origin) return;
   const path = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`).pathname;
-  if (["/api/payments/sslcommerz/success", "/api/payments/sslcommerz/fail", "/api/payments/sslcommerz/cancel", "/api/payments/sslcommerz/ipn"].includes(path)) return;
   let originUrl;
   try { originUrl = new URL(origin); }
   catch { throw new HttpError(403, "This website is not allowed to call the API."); }
@@ -1770,137 +1649,6 @@ function checkOrigin(request, response) {
     response.setHeader("Access-Control-Max-Age", "600");
     response.setHeader("Vary", "Origin");
   }
-}
-
-async function readSslCommerzForm(request) {
-  const contentType = String(request.headers["content-type"] ?? "").toLowerCase();
-  if (!contentType.includes("application/x-www-form-urlencoded")) throw new HttpError(415, "The payment provider sent an unsupported callback format.");
-  return new URLSearchParams((await readBytes(request, 32 * 1024)).toString("utf8"));
-}
-
-async function fetchSslCommerzJson(url) {
-  let response;
-  try {
-    response = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(15_000) });
-  } catch {
-    throw new HttpError(503, "The payment provider could not be reached to verify this transaction.");
-  }
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data || typeof data !== "object") throw new HttpError(503, "The payment provider returned an unreadable verification response.");
-  return data;
-}
-
-function sslCommerzValidatorUrl(path, parameters) {
-  const settings = getSslCommerzSettings();
-  const url = new URL(`/validator/api/${path}`, settings.gatewayHost);
-  url.search = new URLSearchParams({ ...parameters, store_id: config.sslcommerzStoreId, store_passwd: config.sslcommerzStorePassword, format: "json" }).toString();
-  return url;
-}
-
-async function loadSslCommerzTransaction(transactionId) {
-  const url = sslCommerzValidatorUrl("merchantTransIDvalidationAPI.php", { tran_id: transactionId });
-  const data = await fetchSslCommerzJson(url);
-  const records = Array.isArray(data.element) ? data.element : [];
-  return records.find((entry) => entry?.tran_id === transactionId) ?? null;
-}
-
-async function validateSslCommerzPayment(transactionId, valId) {
-  const url = sslCommerzValidatorUrl("validationserverAPI.php", { val_id: valId });
-  const validated = await fetchSslCommerzJson(url);
-  const amount = Number(validated.amount);
-  const risk = Number(validated.risk_level);
-  if (validated.tran_id !== transactionId || !Number.isFinite(amount)
-      || !["VALID", "VALIDATED"].includes(validated.status)
-      || validated.currency !== "BDT" || !Number.isInteger(risk) || ![0, 1].includes(risk)) {
-    return { verified: false, status: String(validated.status ?? "UNKNOWN") };
-  }
-  const service = getAdminDb();
-  const { data, error } = await service.rpc("settle_store_payment", {
-    transaction_id: transactionId,
-    validation_id: String(validated.val_id ?? valId),
-    validated_amount: amount,
-    validated_currency: validated.currency,
-    validated_status: validated.status,
-    validated_risk: risk,
-  });
-  assertNoDbError(error, "The verified payment could not be recorded.");
-  return { verified: true, status: "paid", riskReview: data?.risk_review === true };
-}
-
-async function reconcileSslCommerzPayment(transactionId, callbackValId = "") {
-  if (!/^[A-Za-z0-9_-]{16,30}$/.test(transactionId)) throw new HttpError(400, "The payment transaction ID is invalid.");
-  const service = getAdminDb();
-  const { data: payment, error } = await service.from("payment_transactions")
-    .select("status").eq("provider_transaction_id", transactionId).eq("provider", "sslcommerz").maybeSingle();
-  assertNoDbError(error, "The payment record could not be loaded.");
-  if (!payment) throw new HttpError(404, "The payment transaction was not found.");
-  if (payment.status === "paid") return { status: "paid" };
-  if (payment.status !== "pending") return { status: payment.status };
-
-  if (callbackValId && /^[A-Za-z0-9_-]{1,50}$/.test(callbackValId)) {
-    const result = await validateSslCommerzPayment(transactionId, callbackValId);
-    if (result.verified) return { status: "paid", riskReview: result.riskReview };
-  }
-
-  const providerRecord = await loadSslCommerzTransaction(transactionId);
-  if (!providerRecord) return { status: "pending" };
-  if (["VALID", "VALIDATED"].includes(providerRecord.status) && typeof providerRecord.val_id === "string") {
-    const result = await validateSslCommerzPayment(transactionId, providerRecord.val_id);
-    if (result.verified) return { status: "paid", riskReview: result.riskReview };
-    return { status: "pending" };
-  }
-  if (providerRecord.status === "FAILED") {
-    const amount = Number(providerRecord.amount);
-    const currency = providerRecord.currency;
-    if (!Number.isFinite(amount) || currency !== "BDT") return { status: "pending" };
-    const { error: closeError } = await service.rpc("close_store_payment", {
-      transaction_id: transactionId,
-      final_status: "failed",
-      validated_amount: amount,
-      validated_currency: currency,
-    });
-    assertNoDbError(closeError, "The failed payment could not be closed safely.");
-    return { status: "failed" };
-  }
-  return { status: "pending" };
-}
-
-async function handleSslCommerzCallback(request, response, { ipn = false } = {}) {
-  const fields = await readSslCommerzForm(request);
-  const transactionId = fields.get("tran_id") ?? "";
-  const valId = fields.get("val_id") ?? "";
-  const result = await reconcileSslCommerzPayment(transactionId, valId);
-  if (ipn) {
-    send(response, 200, { received: true, status: result.status });
-    return;
-  }
-  const siteUrl = getSslCommerzSettings().siteUrl;
-  const returnUrl = new URL("/checkout", siteUrl);
-  returnUrl.searchParams.set("payment", "return");
-  returnUrl.searchParams.set("tran_id", transactionId);
-  response.writeHead(303, { Location: returnUrl.toString(), "Cache-Control": "no-store" });
-  response.end();
-}
-
-async function handlePaymentStatus(response, url) {
-  const transactionId = url.searchParams.get("tran_id") ?? "";
-  if (!/^[A-Za-z0-9_-]{16,30}$/.test(transactionId)) throw new HttpError(400, "The payment transaction ID is invalid.");
-  const service = getAdminDb();
-  const { data: payment, error: paymentError } = await service.from("payment_transactions")
-    .select("status,amount_bdt,risk_level,order_id").eq("provider_transaction_id", transactionId).eq("provider", "sslcommerz").maybeSingle();
-  assertNoDbError(paymentError, "The payment status could not be loaded.");
-  if (!payment) throw new HttpError(404, "The payment transaction was not found.");
-  const { data: order, error: orderError } = await service.from("orders")
-    .select("order_number,status,payment_status").eq("id", payment.order_id).maybeSingle();
-  assertNoDbError(orderError, "The order status could not be loaded.");
-  send(response, 200, {
-    status: payment.status,
-    amountBdt: Number(payment.amount_bdt),
-    orderNumber: order ? `CL-${order.order_number}` : null,
-    orderStatus: order?.status ?? null,
-    paymentStatus: order?.payment_status ?? null,
-    riskReview: payment.risk_level === 1,
-  });
 }
 
 async function route(request, response) {
@@ -1931,11 +1679,7 @@ async function route(request, response) {
   if (method === "GET" && url.pathname === "/api/customer/rewards") return handleCustomerRewards(request, response);
   if (method === "POST" && url.pathname === "/api/coupons/validate") return handleCouponValidation(request, response);
   if (method === "POST" && url.pathname === "/api/orders") return handleCreateOrder(request, response);
-  if (method === "POST" && url.pathname === "/api/payments/sslcommerz/init") return handleCreateOrder(request, response, { onlinePayment: true });
   if (method === "POST" && url.pathname === "/api/hooks/supabase/send-sms") return handleSupabaseSendSmsHook(request, response);
-  if (method === "GET" && url.pathname === "/api/payments/sslcommerz/status") return handlePaymentStatus(response, url);
-  if (method === "POST" && ["/api/payments/sslcommerz/success", "/api/payments/sslcommerz/fail", "/api/payments/sslcommerz/cancel"].includes(url.pathname)) return handleSslCommerzCallback(request, response);
-  if (method === "POST" && url.pathname === "/api/payments/sslcommerz/ipn") return handleSslCommerzCallback(request, response, { ipn: true });
   if (method === "POST" && url.pathname === "/api/admin/orders/steadfast") return handleAdminSteadfast(request, response);
   if (url.pathname === "/api/admin/orders" && ["GET", "PATCH", "DELETE"].includes(method)) return handleOrders(request, response, method, url);
   if (method === "GET" && url.pathname === "/api/customer/orders") return handleCustomerOrders(request, response);

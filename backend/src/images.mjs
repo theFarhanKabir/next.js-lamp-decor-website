@@ -3,9 +3,9 @@ import sharp from "sharp";
 import { config } from "./config.mjs";
 import { HttpError } from "./validation.mjs";
 
-const allowedInputFormats = new Set(["jpeg", "png", "webp"]);
+const allowedInputFormats = new Set(["jpeg", "png", "webp", "gif", "tiff", "svg"]);
 const outputWidths = [480, 960, 1600];
-const maxInputPixels = 40_000_000;
+const maxInputPixels = 80_000_000;
 
 export async function optimizeImage(input) {
   if (!Buffer.isBuffer(input) || input.length === 0) throw new HttpError(400, "Choose an image to upload.");
@@ -13,9 +13,9 @@ export async function optimizeImage(input) {
 
   let metadata;
   try { metadata = await sharp(input, { limitInputPixels: maxInputPixels, failOn: "error" }).metadata(); }
-  catch { throw new HttpError(400, "This image could not be read. Try a standard JPG, PNG, WebP, or AVIF file."); }
+  catch { throw new HttpError(400, "This image could not be read. Try JPG, PNG, WebP, AVIF, GIF, TIFF, or SVG."); }
   const isAvif = metadata.format === "heif" && (metadata.mediaType === "image/avif" || metadata.compression === "av1");
-  if (!allowedInputFormats.has(metadata.format) && !isAvif) throw new HttpError(415, "Upload a JPG, PNG, WebP, or AVIF image.");
+  if (!allowedInputFormats.has(metadata.format) && !isAvif) throw new HttpError(415, "Upload a JPG, PNG, WebP, AVIF, GIF, TIFF, or SVG image. Camera RAW photos must be converted to WebP in the admin before upload.");
   if (!metadata.width || !metadata.height || metadata.width * metadata.height > maxInputPixels) {
     throw new HttpError(413, "Image dimensions are too large to process safely.");
   }

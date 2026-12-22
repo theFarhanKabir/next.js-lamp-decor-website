@@ -31,13 +31,7 @@ export async function GET(request: Request) {
     : query.is("archived_at", null);
   const { data, error } = await query;
   if (error) return NextResponse.json({ error: "Could not load orders. Apply the latest Supabase migration and try again." }, { status: 500 });
-  const ids = (data ?? []).map((order) => order.id);
-  const { data: payments, error: paymentError } = ids.length
-    ? await service.from("payment_transactions").select("order_id,status,risk_level").in("order_id", ids)
-    : { data: [], error: null };
-  if (paymentError) return NextResponse.json({ error: "Order payment status could not be loaded." }, { status: 500 });
-  const byOrder = new Map((payments ?? []).map((payment) => [payment.order_id, payment]));
-  return NextResponse.json({ orders: (data ?? []).map((order) => ({ ...order, payment_transaction: byOrder.get(order.id) ?? null })) }, { headers: { "Cache-Control": "no-store" } });
+  return NextResponse.json({ orders: data ?? [] }, { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function PATCH(request: Request) {

@@ -1,10 +1,11 @@
 "use client";
-import { useState, useEffect, useRef, useCallback, useMemo, createContext, useContext } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, createContext, useContext } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import type { User as SupabaseUser } from "@supabase/supabase-js";
 import { createClient as createSupabaseBrowserClient } from "../lib/supabase/client";
 import { apiFetch } from "../lib/api";
+import { useDelayedLoading } from "../lib/use-delayed-loading";
 import {
   ShoppingBag, ShoppingCart, Heart, Home, Search, User, X, Menu,
   ChevronRight, ChevronLeft, ChevronDown, Star, Minus, Plus,
@@ -57,8 +58,10 @@ interface AppCtx {
   authReady: boolean;
   storeStateReady: boolean;
   currentPage: Page;
-  navigate: (name: string, params?: Record<string, string>) => void;
+  navigate: (name: string, params?: Record<string, string>, options?: { sharedImage?: HTMLElement | null }) => void;
   goBack: () => void;
+  navigationTransition: "fade" | "sibling-forward" | "sibling-backward" | "shared" | "shared-backward";
+  sharedTransitionProductId: string | null;
   addToCart: (product: Product, opts?: { size?: string; color?: string; fabric?: string; legFinish?: string; quantity?: number; price?: number }) => void;
   removeFromCart: (id: string) => void;
   clearCart: () => void;
@@ -88,52 +91,29 @@ function handleImgError(e: React.SyntheticEvent<HTMLImageElement, Event>) {
   e.currentTarget.src = FALLBACK_IMG;
 }
 
-function Preloader({ onComplete }: { onComplete: () => void }) {
-  const [fading, setFading] = useState(false);
+function LoadingSkeleton({ className }: { className: string }) {
+  return <div aria-hidden="true" className={`loading-skeleton rounded-md ${className}`} />;
+}
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setFading(true);
-      setTimeout(onComplete, 600);
-    }, 1300);
-    return () => clearTimeout(timer);
-  }, [onComplete]);
+function CollectionLoadingSkeleton() {
+  return <div role="status" aria-label="Loading collection" className="loading-content-enter grid grid-cols-2 gap-x-5 gap-y-10 lg:grid-cols-3">
+    <span className="sr-only">Loading collection…</span>
+    {Array.from({ length: 8 }, (_, index) => <div key={index} className="min-w-0">
+      <LoadingSkeleton className="mb-4 aspect-[4/5] w-full rounded-lg" />
+      <LoadingSkeleton className="h-3.5 w-3/4" />
+      <LoadingSkeleton className="mt-2 h-3 w-1/3" />
+    </div>)}
+  </div>;
+}
 
-  return (
-    <div
-      className={`fixed inset-0 z-[9999] bg-[#1A1815] text-[#FFFFFF] flex flex-col items-center justify-center transition-opacity duration-700 ease-out ${
-        fading ? "opacity-0 pointer-events-none" : "opacity-100"
-      }`}
-    >
-      {/* Brand Monogram */}
-      <div className="relative mb-6 flex items-center justify-center">
-        <div className="w-16 h-16 rounded-full border border-[#A67C3D]/40 animate-ping absolute inset-0 opacity-30" />
-        <div className="w-16 h-16 rounded-full border border-[#A67C3D] flex items-center justify-center bg-[#1A1815] shadow-2xl">
-          <span className="text-[26px] font-light text-[#EDE3D0]" style={{ fontFamily: "'Fraunces', serif" }}>
-            M
-          </span>
-        </div>
-      </div>
-
-      <h1
-        className="text-[28px] md:text-[34px] font-light tracking-[0.3em] uppercase text-[#FFFFFF] mb-2 text-center"
-        style={{ fontFamily: "'Fraunces', serif" }}
-      >
-        Cloud Lamps & Mirrors
-      </h1>
-      <p className="text-[10px] md:text-[11px] font-medium tracking-[0.35em] uppercase text-[#A67C3D] mb-8 text-center">
-        Lighting, Mirrors, Shades & Tables
-      </p>
-
-      {/* Progress Bar */}
-      <div className="w-44 h-[2px] bg-[#3A3530] rounded-full overflow-hidden relative">
-        <div
-          className="h-full bg-gradient-to-r from-[#A67C3D] via-[#C9A362] to-[#EDE3D0] rounded-full transition-all duration-1000 ease-out"
-          style={{ width: fading ? "100%" : "85%" }}
-        />
-      </div>
+function ProductPageLoadingSkeleton() {
+  return <section role="status" aria-label="Loading product" className="loading-content-enter mx-auto max-w-[1800px] px-5 py-8 sm:px-8">
+    <span className="sr-only">Loading product details…</span>
+    <div className="grid gap-10 lg:grid-cols-2 lg:gap-20">
+      <div><LoadingSkeleton className="aspect-[4/5] w-full rounded-lg" /><div className="mt-4 grid grid-cols-4 gap-3">{Array.from({ length: 4 }, (_, index) => <LoadingSkeleton key={index} className="aspect-[4/5] rounded-md" />)}</div></div>
+      <div className="pt-2"><LoadingSkeleton className="h-3 w-32" /><LoadingSkeleton className="mt-6 h-9 w-4/5" /><LoadingSkeleton className="mt-3 h-4 w-1/3" /><LoadingSkeleton className="mt-8 h-24 w-full rounded-lg" /><LoadingSkeleton className="mt-7 h-11 w-full rounded-md" /></div>
     </div>
-  );
+  </section>;
 }
 
 function Reveal({
@@ -420,6 +400,9 @@ function routeForPage(name: string, params?: Record<string, string>) {
   }
 }
 
+const siblingNavigationPages = new Set(["home", "listing", "cart", "wishlist"]);
+const areSiblingPages = (from: string, to: string) => from !== to && siblingNavigationPages.has(from) && siblingNavigationPages.has(to);
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -431,15 +414,65 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [user, setUser] = useState<SupabaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [loading, setLoading] = useState(true);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<StoreSubcategory[]>([]);
   const [catalogSource, setCatalogSource] = useState<CatalogSource>("loading");
   const [homepageContent, setHomepageContent] = useState<HomepageContent>(DEFAULT_HOMEPAGE_CONTENT);
+  const [navigationTransition, setNavigationTransition] = useState<AppCtx["navigationTransition"]>("fade");
+  const [sharedTransitionProductId, setSharedTransitionProductId] = useState<string | null>(null);
+  const scrollPositionsRef = useRef(new Map<string, number>());
+  const pendingPopstateRef = useRef(false);
+  const previousPathnameRef = useRef(pathname || "/");
   const hydratedStateKeyRef = useRef("");
   const storeStateKey = authReady ? `cloud-lamps-store-state-v1:${user?.id ?? "guest"}` : "";
   const currentPage = pageFromPathname(pathname || "/");
-  const finishLoading = useCallback(() => setLoading(false), []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      pendingPopstateRef.current = true;
+      const previousPage = pageFromPathname(previousPathnameRef.current);
+      const nextPage = pageFromPathname(window.location.pathname);
+      const sharedBack = previousPage.name === "product" && nextPage.name === "listing" && sharedTransitionProductId === previousPage.params?.id;
+      const sharedForward = previousPage.name === "listing" && nextPage.name === "product" && sharedTransitionProductId === nextPage.params?.id;
+      const siblingBack = areSiblingPages(previousPage.name, nextPage.name);
+      const transition: AppCtx["navigationTransition"] = sharedBack ? "shared-backward" : sharedForward ? "shared" : siblingBack ? "sibling-backward" : "fade";
+      const transitionDocument = document as Document & { startViewTransition?: (callback: () => void) => { finished: Promise<void> } };
+      if (transitionDocument.startViewTransition && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        document.documentElement.dataset.pageTransition = transition;
+        document.documentElement.dataset.nativeViewTransition = "true";
+        try {
+          const viewTransition = transitionDocument.startViewTransition.call(document, () => setNavigationTransition(transition));
+          void viewTransition.finished.finally(() => {
+            delete document.documentElement.dataset.nativeViewTransition;
+            delete document.documentElement.dataset.pageTransition;
+          });
+        } catch {
+          delete document.documentElement.dataset.nativeViewTransition;
+          delete document.documentElement.dataset.pageTransition;
+          setNavigationTransition(transition);
+        }
+      } else setNavigationTransition(transition);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [sharedTransitionProductId]);
+
+  useLayoutEffect(() => {
+    const nextPathname = pathname || "/";
+    if (previousPathnameRef.current === nextPathname) return;
+    const nextPage = pageFromPathname(nextPathname);
+    const previousPage = pageFromPathname(previousPathnameRef.current);
+    const isSiblingNavigation = areSiblingPages(previousPage.name, nextPage.name);
+    const isBack = pendingPopstateRef.current;
+    if (isBack) {
+      const isSharedBack = previousPage.name === "product" && nextPage.name === "listing" && sharedTransitionProductId === previousPage.params?.id;
+      setNavigationTransition(isSharedBack ? "shared-backward" : isSiblingNavigation ? "sibling-backward" : "fade");
+      const restoreY = scrollPositionsRef.current.get(nextPathname);
+      if (restoreY !== undefined) window.scrollTo({ top: restoreY, behavior: "auto" });
+    } else window.scrollTo({ top: 0, behavior: "auto" });
+    previousPathnameRef.current = nextPathname;
+    pendingPopstateRef.current = false;
+  }, [pathname, sharedTransitionProductId]);
 
   useEffect(() => {
     let active = true;
@@ -578,10 +611,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const navigate = useCallback((name: string, params?: Record<string, string>) => {
-    router.push(routeForPage(name, params), { scroll: false });
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }, [router]);
+  const navigate = useCallback((name: string, params?: Record<string, string>, options?: { sharedImage?: HTMLElement | null }) => {
+    const destination = routeForPage(name, params);
+    const transition: AppCtx["navigationTransition"] = name === "product" && currentPage.name !== "product" && options?.sharedImage
+      ? "shared"
+      : areSiblingPages(currentPage.name, name) ? "sibling-forward" : "fade";
+    scrollPositionsRef.current.set(pathname || "/", window.scrollY);
+    const update = () => {
+      setNavigationTransition(transition);
+      setSharedTransitionProductId(transition === "shared" ? params?.id ?? null : null);
+      if (transition === "shared" && options?.sharedImage) options.sharedImage.style.setProperty("view-transition-name", "storefront-product-image");
+      router.push(destination, { scroll: false });
+    };
+    const transitionDocument = document as Document & { startViewTransition?: (callback: () => void) => { finished: Promise<void> } };
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (transitionDocument.startViewTransition && !reducedMotion) {
+      document.documentElement.dataset.pageTransition = transition;
+      document.documentElement.dataset.nativeViewTransition = "true";
+      try {
+        const viewTransition = transitionDocument.startViewTransition.call(document, update);
+        void viewTransition.finished.finally(() => {
+          delete document.documentElement.dataset.nativeViewTransition;
+          delete document.documentElement.dataset.pageTransition;
+          options?.sharedImage?.style.removeProperty("view-transition-name");
+        });
+      } catch {
+        delete document.documentElement.dataset.nativeViewTransition;
+        delete document.documentElement.dataset.pageTransition;
+        update();
+        if (options?.sharedImage) window.setTimeout(() => options.sharedImage?.style.removeProperty("view-transition-name"), 360);
+      }
+    } else {
+      update();
+      if (options?.sharedImage) window.setTimeout(() => options.sharedImage?.style.removeProperty("view-transition-name"), 360);
+    }
+  }, [currentPage.name, pathname, router]);
 
   const goBack = useCallback(() => {
     router.back();
@@ -646,14 +710,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   return (
     <AppContext.Provider value={{
         products: collectionProducts, categories, catalogSource, homepageContent, cart, wishlist, miniCartOpen, searchOpen, toasts, currentPage,
-        navigate, goBack, addToCart, removeFromCart, clearCart, updateQty, toggleWishlist,
+        navigate, goBack, navigationTransition, sharedTransitionProductId, addToCart, removeFromCart, clearCart, updateQty, toggleWishlist,
         openMiniCart: () => setMiniCartOpen(true),
         closeMiniCart: () => setMiniCartOpen(false),
         openSearch: () => setSearchOpen(true),
         closeSearch: () => setSearchOpen(false),
         dismissToast, cartCount, cartSubtotal, user, authReady, storeStateReady, signOut,
       }}>
-      {loading && <Preloader onComplete={finishLoading} />}
       {children}
     </AppContext.Provider>
   );
@@ -796,7 +859,8 @@ function CustomerReviews({
 // ─────────────────────────────────────────────────────────────────────────────
 
 function ProductCard({ product, index = 0 }: { product: Product; index?: number }) {
-  const { addToCart, closeMiniCart, toggleWishlist, wishlist, navigate } = useApp();
+  const { addToCart, closeMiniCart, toggleWishlist, wishlist, navigate, navigationTransition, sharedTransitionProductId } = useApp();
+  const sharedCardImageRef = useRef<HTMLImageElement>(null);
   const [hovered, setHovered] = useState(false);
   const [swatchIdx, setSwatchIdx] = useState(0);
   const [swatchInteracted, setSwatchInteracted] = useState(false);
@@ -809,11 +873,22 @@ function ProductCard({ product, index = 0 }: { product: Product; index?: number 
   const isWished = wishlist.includes(product.id);
   const displayPrice = product.salePrice ?? product.basePrice;
 
+  useLayoutEffect(() => {
+    const image = sharedCardImageRef.current;
+    if (!image || navigationTransition !== "shared-backward" || sharedTransitionProductId !== product.id) return;
+    image.style.setProperty("view-transition-name", "storefront-product-image");
+    return () => image.style.removeProperty("view-transition-name");
+  }, [navigationTransition, product.id, sharedTransitionProductId]);
+
   return (
     <Reveal delay={(index % 4) * 70}>
       <div
         className="group cursor-pointer"
-        onClick={() => navigate("product", { id: product.id })}
+        onClick={(event) => {
+          flushSync(() => setHovered(false));
+          const sharedImage = event.currentTarget.querySelector<HTMLElement>("[data-shared-product-image]");
+          navigate("product", { id: product.id }, { sharedImage });
+        }}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         onFocus={() => setHovered(true)}
@@ -833,11 +908,13 @@ function ProductCard({ product, index = 0 }: { product: Product; index?: number 
           }}
         >
           <img
+            ref={sharedCardImageRef}
             src={cardImage}
             srcSet={cardImageSrcSet}
             sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw"
             alt={product.name}
             onError={handleImgError}
+            data-shared-product-image
             className="absolute inset-0 w-full h-full object-cover transition-opacity duration-500"
             style={{ opacity: hovered ? 0 : 1, transform: "scale(1.12)" }}
           />
@@ -1537,7 +1614,7 @@ function HeroSection() {
           className="absolute inset-0 transition-opacity duration-700"
           style={{ opacity: i === activeIndex ? 1 : 0 }}
         >
-          <img src={s.image} srcSet={responsiveImageSrcSet(s.imageVariants)} sizes="100vw" alt={s.alt} onError={handleImgError} className="w-full h-full object-cover" />
+          <img src={s.image} srcSet={responsiveImageSrcSet(s.imageVariants)} sizes="100vw" alt={s.alt} onError={handleImgError} style={{ objectFit: s.imageCrop?.zoom === 1 ? "contain" : "cover", objectPosition: s.imageCrop ? `${s.imageCrop.x}% ${s.imageCrop.y}%` : s.imagePosition ?? "center", transform: s.imageCrop?.zoom !== undefined && s.imageCrop.zoom !== 1 ? `scale(${s.imageCrop.zoom})` : undefined, transformOrigin: s.imageCrop ? `${s.imageCrop.x}% ${s.imageCrop.y}%` : undefined }} className="w-full h-full object-cover" />
           <div className="absolute inset-0 bg-gradient-to-r from-[#18242E]/55 via-[#263847]/20 to-transparent" />
           <div className="absolute inset-0 bg-gradient-to-t from-[#12191F]/35 via-transparent to-transparent" />
         </div>
@@ -1617,7 +1694,6 @@ function HeroSection() {
 function CategorySection() {
   const { navigate, homepageContent } = useApp();
   const categories = homepageContent.categories.filter((category) => category.active);
-  if (!categories.length) return null;
   return (
     <section className="mx-auto max-w-[1800px] bg-white px-5 py-10 sm:px-8 md:py-14 xl:px-10">
       <Reveal>
@@ -1631,11 +1707,11 @@ function CategorySection() {
         </div>
       </Reveal>
       <div className="grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 sm:gap-x-5 lg:grid-cols-4 xl:grid-cols-6">
-        {categories.map((category, index) => (
+        {!categories.length ? <div className="col-span-full flex flex-col items-center rounded-2xl border border-[#e7dfd3] bg-[#fbfaf8] px-6 py-10 text-center sm:py-12"><img src="/images/collection-empty.svg" alt="" className="mb-4 h-28 w-40 object-contain" /><p className="text-[11px] font-medium uppercase tracking-[0.16em] text-[#927044]">A considered collection is on its way</p><p className="mt-2 max-w-md text-[13px] leading-relaxed text-[#81796e]">Our team is preparing the first category stories. New collections will appear here as soon as they are ready.</p></div> : categories.map((category, index) => (
           <Reveal key={category.slug} delay={index * 70}>
             <button type="button" onClick={() => navigate("listing", { category: category.slug })} aria-label={`Browse ${category.name}`} className="group block w-full text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A67C3D] focus-visible:ring-offset-4">
               <span className="relative mb-3 block aspect-square overflow-hidden rounded-[4px] bg-[#FFFFFF]">
-                <img src={category.image} srcSet={responsiveImageSrcSet(category.imageVariants)} sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 16vw" alt={category.alt} onError={handleImgError} loading="lazy" className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.04]" />
+                <img src={category.image} srcSet={responsiveImageSrcSet(category.imageVariants)} sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 16vw" alt={category.alt} onError={handleImgError} loading="lazy" style={{ objectFit: category.imageCrop?.zoom === 1 ? "contain" : "cover", objectPosition: category.imageCrop ? `${category.imageCrop.x}% ${category.imageCrop.y}%` : category.imagePosition ?? "center", transform: category.imageCrop?.zoom !== undefined && category.imageCrop.zoom !== 1 ? `scale(${category.imageCrop.zoom})` : undefined, transformOrigin: category.imageCrop ? `${category.imageCrop.x}% ${category.imageCrop.y}%` : undefined }} className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.04]" />
                 <span aria-hidden="true" className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-300 group-hover:bg-black/25 group-focus-visible:bg-black/25">
                   <span className="flex h-10 w-10 items-center justify-center rounded-full bg-white/95 text-2xl font-light text-[#1A1815] opacity-0 shadow-sm transition-opacity duration-300 group-hover:opacity-100 group-focus-visible:opacity-100">+</span>
                 </span>
@@ -1654,7 +1730,7 @@ function NewArrivals() {
   const arrivals = homepageContent.newArrivals.productIds
     .map((id) => products.find((product) => product.id === id))
     .filter((product): product is Product => Boolean(product));
-  if (!homepageContent.newArrivals.active || !arrivals.length) return null;
+  if (arrivals.length && !homepageContent.newArrivals.active) return null;
   return (
     <section className="bg-white px-5 py-12 sm:px-8 md:py-16 xl:px-10">
       <div className="mx-auto max-w-[1440px]">
@@ -1664,9 +1740,9 @@ function NewArrivals() {
             <button onClick={() => navigate("listing", { category: "new" })} className="text-[10px] font-medium uppercase tracking-widest text-[#4A463F] hover:text-black">Shop all <ArrowRight className="ml-1 inline" size={12} /></button>
           </div>
         </Reveal>
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+        {!arrivals.length ? <div className="flex flex-col items-center rounded-2xl border border-[#e7dfd3] bg-[#fbfaf8] px-6 py-9 text-center sm:py-11"><img src="/images/collection-empty.svg" alt="" className="mb-3 h-24 w-36 object-contain" /><p className="text-[11px] font-medium uppercase tracking-[0.15em] text-[#927044]">New pieces are in the works</p><p className="mt-2 max-w-md text-[12px] leading-relaxed text-[#81796e]">New arrivals will show here when the first products are ready.</p></div> : <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
           {arrivals.map((product, index) => <Reveal key={product.id} delay={index * 50}><button onClick={() => navigate("product", { id: product.id })} className="group w-full text-left"><span className="relative mb-3 block aspect-[4/5] overflow-hidden rounded-md bg-white"><img src={product.images.silo || product.images.lifestyle} srcSet={product.images.siloSrcSet} sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw" alt={product.name} onError={handleImgError} loading="lazy" className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.04]" /><span className="absolute left-3 top-3 rounded-full bg-[#1A1815] px-3 py-1.5 text-[9px] font-semibold uppercase tracking-wider text-white">New</span></span><span className="block text-[13px] font-semibold text-[#1A1815]">{product.name}</span><span className="mt-1 block text-[12px] text-[#6F695F]">{formatPrice(product.salePrice ?? product.basePrice)}</span></button></Reveal>)}
-        </div>
+        </div>}
       </div>
     </section>
   );
@@ -1731,7 +1807,7 @@ function BrandBento() {
   const artisanImage = U("photo-1774428571582-9bd41e95a6ca", 800);
   const tableImage = U("photo-1784651859128-b04c1d4732f3", 800);
   const shadeImage = U("photo-1774444052266-2e4b58d85c3b", 800);
-  const accentImage = U("photo-1513506003901-1e6a229e2d15", 700);
+  const accentImage = "https://images.unsplash.com/photo-1768203628304-adebd5b8107a?auto=format&fit=crop&crop=entropy&w=900&h=1100&q=85";
   // Unsplash: Chris LaBarge, "Dark floral painting above a wooden desk with lamp".
   const backdropImage = "https://images.unsplash.com/photo-1769320064954-5c8a7eefc2ab?auto=format&fit=crop&w=2400&q=85";
 
@@ -1799,9 +1875,10 @@ function BrandBento() {
               <div><p className="mb-1 text-[17px] font-semibold xl:text-[19px]">Quality materials</p><p className="text-[14px] leading-relaxed text-[#62685b] xl:text-[15px]">Glass, brass, linen, and solid wood.</p></div>
             </article>
 
-            <article className="group relative col-span-2 flex min-h-[180px] cursor-pointer items-end justify-between gap-3 overflow-hidden rounded-[18px] border border-white/85 bg-[#f1e9dd] p-4 text-[#29251f] shadow-[0_10px_28px_rgba(46,38,27,0.1)] transition-[border-color,box-shadow] duration-500 hover:border-white hover:shadow-[0_18px_48px_rgba(26,22,18,0.2)] sm:p-5 xl:col-span-2 xl:min-h-0 xl:p-6">
-              <div className="relative z-10 max-w-[58%]"><p className="mb-2 text-[12px] uppercase tracking-[0.12em] text-[#927044]">Pairing suggestion</p><p className="text-[20px] leading-tight sm:text-[22px] xl:text-[25px]" style={{ fontFamily: "'Fraunces', serif" }}>A lamp, a shade, a softer room.</p></div>
-              <img src={accentImage} alt="" loading="lazy" decoding="async" className="absolute right-2 top-2 h-[82%] w-[43%] rounded-xl object-cover object-center scale-100 will-change-transform transition-transform duration-[1800ms] ease-in-out group-hover:scale-[1.05]" />
+            <article className="group relative col-span-2 flex min-h-[180px] cursor-pointer items-center overflow-hidden rounded-[18px] border border-white/85 bg-[#302b24] p-4 text-[#f8f2e9] shadow-[0_10px_28px_rgba(46,38,27,0.1)] transition-[border-color,box-shadow] duration-500 hover:border-white hover:shadow-[0_18px_48px_rgba(26,22,18,0.2)] sm:p-5 xl:col-span-2 xl:min-h-0 xl:p-6">
+              <img src={accentImage} alt="" loading="lazy" decoding="async" className="absolute inset-0 h-full w-full object-cover object-center" />
+              <span aria-hidden="true" className="absolute inset-0 bg-gradient-to-r from-[#211d19]/85 via-[#211d19]/55 to-[#211d19]/10" />
+              <div className="relative z-10 w-[62%]"><p className="mb-2 text-[11px] uppercase tracking-[0.12em] text-[#e2bb83] sm:text-[12px]">Pairing suggestion</p><p className="text-[20px] leading-tight sm:text-[22px] xl:text-[25px]" style={{ fontFamily: "'Fraunces', serif" }}>A lamp, a shade, a softer room.</p></div>
             </article>
           </div>
         </div>
@@ -1811,8 +1888,8 @@ function BrandBento() {
 }
 function HotDeals() {
   const { addToCart, closeMiniCart, navigate, products, homepageContent } = useApp();
-  const demoDeals = homepageContent.hotDeals.filter((deal) => deal.active);
-  if (!homepageContent.hotDealsActive || !demoDeals.length) return null;
+  const demoDeals = homepageContent.hotDeals.filter((deal) => deal.active && products.some((product) => product.id === deal.productId));
+  if (homepageContent.hotDeals.length && !homepageContent.hotDealsActive) return null;
 
   return (
     <section className="py-16 md:py-20 bg-[#FFFFFF]">
@@ -1835,7 +1912,7 @@ function HotDeals() {
           </div>
         </Reveal>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-4 md:gap-x-5 gap-y-8 md:gap-y-10">
+        {!demoDeals.length ? <div className="flex flex-col items-center rounded-2xl border border-[#e7dfd3] bg-[#fbfaf8] px-6 py-9 text-center sm:py-11"><img src="/images/collection-empty.svg" alt="" className="mb-3 h-24 w-36 object-contain" /><p className="text-[11px] font-medium uppercase tracking-[0.15em] text-[#927044]">Good finds, when they’re ready</p><p className="mt-2 max-w-md text-[12px] leading-relaxed text-[#81796e]">Special offers will appear here when the store has its first deals.</p></div> : <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-4 md:gap-x-5 gap-y-8 md:gap-y-10">
           {demoDeals.map((deal, index) => (
             <Reveal key={`${deal.name}-${index}`} delay={(index % 4) * 50}>
               {(() => {
@@ -1846,7 +1923,7 @@ function HotDeals() {
                   <div className="group w-full text-left">
                     <div className="relative mb-3 aspect-[4/5] overflow-hidden rounded-lg bg-[#FFFFFF]">
                       <button type="button" onClick={() => navigate("product", { id: product.id })} aria-label={`View ${deal.name}`} className="absolute inset-0 h-full w-full">
-                      <img src={deal.image} srcSet={responsiveImageSrcSet(deal.imageVariants)} sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw" alt={deal.alt || deal.name} onError={handleImgError} className="absolute inset-0 h-full w-full scale-[1.12] object-cover transition-transform duration-500 group-hover:scale-[1.16]" />
+                      <img src={deal.image} srcSet={responsiveImageSrcSet(deal.imageVariants)} sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw" alt={deal.alt || deal.name} onError={handleImgError} style={{ objectFit: deal.imageCrop?.zoom === 1 ? "contain" : "cover", objectPosition: deal.imageCrop ? `${deal.imageCrop.x}% ${deal.imageCrop.y}%` : deal.imagePosition ?? "center", transform: deal.imageCrop?.zoom !== undefined && deal.imageCrop.zoom !== 1 ? `scale(${deal.imageCrop.zoom})` : undefined, transformOrigin: deal.imageCrop ? `${deal.imageCrop.x}% ${deal.imageCrop.y}%` : undefined }} className="absolute inset-0 h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.04]" />
                         <span className="absolute top-3 left-3 rounded-full bg-[#A64C3C] px-3 py-1.5 text-[9px] font-semibold tracking-wider uppercase text-white">Hot deal</span>
                       </button>
                       <div className="product-card-desktop-actions absolute inset-x-0 bottom-0 z-10 translate-y-full bg-gradient-to-t from-black/45 to-transparent px-3 pb-3 pt-12 transition-transform duration-300 group-hover:translate-y-0 group-focus-within:translate-y-0">
@@ -1886,7 +1963,7 @@ function HotDeals() {
               })()}
             </Reveal>
           ))}
-        </div>
+        </div>}
       </div>
     </section>
   );
@@ -2093,6 +2170,7 @@ function matchesPrice(p: Product, min: number, max: number) {
 
 function ListingPage({ params }: { params?: Record<string, string> }) {
   const { navigate, products, catalogSource } = useApp();
+  const showCatalogLoading = useDelayedLoading(catalogSource === "loading");
   const cat = params?.category || "all";
   const [sort, setSort] = useState("relevance");
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
@@ -2707,7 +2785,7 @@ function ListingPage({ params }: { params?: Record<string, string> }) {
                 })}
               </div>
             ) : catalogSource === "loading" ? (
-              <div role="status" className="rounded-lg border border-[#DBD5C7] bg-white px-6 py-20 text-center text-[13px] text-[#8A8377]">Loading the collection…</div>
+              showCatalogLoading ? <CollectionLoadingSkeleton /> : <div aria-hidden="true" className="min-h-[360px]" />
             ) : catalogSource !== "supabase" ? (
               <div role="alert" className="rounded-lg border border-[#DBD5C7] bg-white px-6 py-20 text-center">
                 <h3 className="mb-2 text-[22px] font-light text-[#1A1815]" style={{ fontFamily: "'Fraunces', serif" }}>Products are temporarily unavailable</h3>
@@ -2802,7 +2880,9 @@ function ListingPage({ params }: { params?: Record<string, string> }) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function ProductPage({ params }: { params?: Record<string, string> }) {
-  const { navigate, addToCart, closeMiniCart, toggleWishlist, wishlist, user, authReady, products, catalogSource } = useApp();
+  const { navigate, addToCart, closeMiniCart, toggleWishlist, wishlist, user, authReady, products, catalogSource, sharedTransitionProductId } = useApp();
+  const showCatalogLoading = useDelayedLoading(catalogSource === "loading");
+  const sharedTransitionImageRef = useRef<HTMLImageElement>(null);
   const matchingProduct = products.find((p) => p.id === params?.id);
   const productId = matchingProduct?.id;
   const initialSize = matchingProduct?.sizes?.[1]?.label ?? matchingProduct?.sizes?.[0]?.label;
@@ -2815,6 +2895,12 @@ function ProductPage({ params }: { params?: Record<string, string> }) {
   const [productReviews, setProductReviews] = useState<CustomerReview[]>([]);
   const [reviewsLoading, setReviewsLoading] = useState(true);
   const [reviewsError, setReviewsError] = useState("");
+  useLayoutEffect(() => {
+    const image = sharedTransitionImageRef.current;
+    if (!image || sharedTransitionProductId !== productId) return;
+    image.style.setProperty("view-transition-name", "storefront-product-image");
+    return () => image.style.removeProperty("view-transition-name");
+  }, [productId, sharedTransitionProductId]);
   useEffect(() => {
     setSelectedSize(initialSize);
   }, [productId, initialSize]);
@@ -2840,7 +2926,7 @@ function ProductPage({ params }: { params?: Record<string, string> }) {
     return () => { active = false; };
   }, [productId]);
   if (catalogSource === "loading") {
-    return <section className="mx-auto flex min-h-[60vh] max-w-3xl items-center justify-center px-6 text-center text-sm text-[#8A8377]" role="status">Loading product…</section>;
+    return showCatalogLoading ? <ProductPageLoadingSkeleton /> : <div aria-hidden="true" className="min-h-[60vh]" />;
   }
   if (!matchingProduct) {
     return (
@@ -2951,7 +3037,7 @@ function ProductPage({ params }: { params?: Record<string, string> }) {
               className="relative rounded-lg overflow-hidden bg-[#FFFFFF] mb-4"
               style={{ aspectRatio: "4/5" }}
             >
-              <img src={mockImages[imgIdx]} srcSet={productImageSrcSet(product, mockImages[imgIdx])} sizes="(max-width: 1024px) 100vw, 50vw" alt={product.name} className="h-full w-full scale-[1.08] object-cover transition-opacity duration-300" />
+              <img ref={sharedTransitionImageRef} src={mockImages[imgIdx]} srcSet={productImageSrcSet(product, mockImages[imgIdx])} sizes="(max-width: 1024px) 100vw, 50vw" alt={product.name} className="h-full w-full scale-[1.08] object-cover transition-opacity duration-300" />
               {imgIdx > 0 && (
                 <button
                   onClick={() => setImgIdx((i) => i - 1)}
@@ -3268,9 +3354,8 @@ function ProductPage({ params }: { params?: Record<string, string> }) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function CheckoutPage() {
-  const { cart, cartSubtotal, navigate, clearCart, user, authReady, storeStateReady } = useApp();
+  const { cart, cartSubtotal, navigate, clearCart, user, authReady } = useApp();
   const [done, setDone] = useState(false);
-  const [gatewayReturn, setGatewayReturn] = useState<{ status: "checking" | "paid" | "failed" | "cancelled" | "pending"; orderNumber?: string; riskReview?: boolean } | null>(null);
   const [placingOrder, setPlacingOrder] = useState(false);
   const [checkoutError, setCheckoutError] = useState("");
   const [couponCode, setCouponCode] = useState("");
@@ -3281,7 +3366,6 @@ function CheckoutPage() {
   const [redeemRewards, setRedeemRewards] = useState(false);
   const [confirmedTotal, setConfirmedTotal] = useState<number | null>(null);
   const [deliveryMethod, setDeliveryMethod] = useState<"standard" | "express">("standard");
-  const [paymentMethod, setPaymentMethod] = useState<"bkash" | "cod">("bkash");
   const [details, setDetails] = useState({ name: "", email: "", address: "", city: "", postalCode: "", phone: "" });
   const [orderId, setOrderId] = useState("");
   useEffect(() => {
@@ -3293,38 +3377,6 @@ function CheckoutPage() {
       phone: current.phone || user.phone || "",
     }));
   }, [authReady, user?.id]);
-  useEffect(() => {
-    if (!storeStateReady) return;
-    const search = new URLSearchParams(window.location.search);
-    if (search.get("payment") !== "return") return;
-    const transactionId = search.get("tran_id") ?? "";
-    if (!/^[A-Za-z0-9_-]{16,30}$/.test(transactionId)) {
-      setGatewayReturn({ status: "pending" });
-      return;
-    }
-    let active = true;
-    let attempts = 0;
-    let timer = 0;
-    setGatewayReturn({ status: "checking" });
-    const check = async () => {
-      attempts += 1;
-      try {
-        const response = await apiFetch(`/api/payments/sslcommerz/status?tran_id=${encodeURIComponent(transactionId)}`, { cache: "no-store" });
-        const result = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error("Payment status is not available yet.");
-        if (!active) return;
-        if (["paid", "failed", "cancelled"].includes(result.status)) {
-          setGatewayReturn({ status: result.status, orderNumber: result.orderNumber, riskReview: result.riskReview === true });
-          if (result.status === "paid") clearCart();
-          return;
-        }
-      } catch { /* IPN and the browser return can arrive in either order. */ }
-      if (active && attempts < 20) timer = window.setTimeout(() => void check(), 2000);
-      else if (active) setGatewayReturn({ status: "pending" });
-    };
-    void check();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [clearCart, storeStateReady]);
   useEffect(() => {
     if (!authReady || !user) { setRewardInfo(null); setRedeemRewards(false); return; }
     let active = true;
@@ -3380,7 +3432,7 @@ function CheckoutPage() {
     setPlacingOrder(true);
     setCheckoutError("");
     try {
-      const response = await apiFetch(paymentMethod === "cod" ? "/api/orders" : "/api/payments/sslcommerz/init", {
+      const response = await apiFetch("/api/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         cache: "no-store",
@@ -3388,7 +3440,7 @@ function CheckoutPage() {
           customer: { name: details.name, email: details.email, phone: details.phone },
           shipping: { address: details.address, city: details.city, postalCode: details.postalCode },
           deliveryMethod,
-          paymentMethod,
+          paymentMethod: "cod",
           couponCode: appliedCoupon?.code ?? null,
           redeemRewards,
           items: cart.map((item) => ({
@@ -3400,15 +3452,6 @@ function CheckoutPage() {
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Your order could not be saved. Please try again.");
-      if (paymentMethod !== "cod") {
-        let redirect: URL;
-        try { redirect = new URL(result.redirectUrl); } catch { throw new Error("The payment gateway returned an invalid redirect. Contact the store before retrying."); }
-        if (redirect.protocol !== "https:" || !["sandbox.sslcommerz.com", "securepay.sslcommerz.com"].includes(redirect.hostname)) {
-          throw new Error("The payment gateway returned an untrusted redirect. Contact the store before retrying.");
-        }
-        window.location.assign(redirect.toString());
-        return;
-      }
       if (typeof result.orderNumber !== "string" || !result.orderNumber) throw new Error("The server did not return an order confirmation. Please contact the store before retrying.");
       setOrderId(result.orderNumber);
       setConfirmedTotal(Number.isFinite(Number(result.total)) ? Math.round(Number(result.total) * 100) : orderTotal);
@@ -3429,34 +3472,10 @@ function CheckoutPage() {
           <h1 className="text-[30px] font-light text-[#1A1815] mb-3" style={{ fontFamily: "'Fraunces', serif" }}>Order received</h1>
           <p className="text-[13px] text-[#8A8377] mb-2" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{orderId}</p>
           <p className="text-[14px] text-[#4A463F] mb-8 leading-relaxed">Thank you{details.name ? `, ${details.name}` : ""}. Your order has been saved for {details.email}.</p>
-          <p className="mb-7 text-xs leading-5 text-[#8A8377]">Order total: {formatPrice(confirmedTotal ?? orderTotal)}. {paymentMethod === "cod" ? "Your order is pending confirmation. Payment is due on delivery." : "Your order is saved with payment pending. The store will contact you to confirm online payment."}</p>
+          <p className="mb-7 text-xs leading-5 text-[#8A8377]">Order total: {formatPrice(confirmedTotal ?? orderTotal)}. Your order is pending confirmation. Payment is due on delivery.</p>
           <button type="button" onClick={() => navigate("home")} className="inline-flex items-center gap-2 bg-[#1A1815] text-[#FFFFFF] text-[11px] font-medium tracking-widest uppercase px-7 py-3.5 rounded-[4px] hover:bg-[#2E2A24] transition-colors">Continue shopping</button>
         </div>
       </div>
-    );
-  }
-
-  if (gatewayReturn) {
-    const paid = gatewayReturn.status === "paid";
-    const finished = paid || gatewayReturn.status === "failed" || gatewayReturn.status === "cancelled";
-    return (
-      <section className="mx-auto flex min-h-[60vh] max-w-2xl flex-col items-center justify-center px-6 py-16 text-center">
-        <div className={`mb-6 flex h-16 w-16 items-center justify-center rounded-full ${paid ? "bg-[#E7EADD]" : "bg-[#F4EFE5]"}`}>
-          {paid ? <Check size={26} className="text-[#6F7D5E]" /> : <ShoppingBag size={25} className="text-[#A67C3D]" />}
-        </div>
-        <h1 className="mb-3 text-3xl font-light text-[#1A1815]" style={{ fontFamily: "'Fraunces', serif" }}>
-          {gatewayReturn.status === "checking" ? "Checking your payment" : paid ? "Payment received" : gatewayReturn.status === "failed" ? "Payment was not completed" : gatewayReturn.status === "cancelled" ? "Payment cancelled" : "Payment confirmation pending"}
-        </h1>
-        {gatewayReturn.orderNumber && <p className="mb-3 text-[13px] text-[#8A8377]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{gatewayReturn.orderNumber}</p>}
-        <p className="mb-7 max-w-lg text-sm leading-6 text-[#68635B]">
-          {paid
-            ? gatewayReturn.riskReview ? "Your payment was received and is awaiting a store review before the order is processed." : "Your payment was verified by the payment provider and your order is confirmed."
-            : gatewayReturn.status === "failed" || gatewayReturn.status === "cancelled" ? "The payment was not completed. Your bag is still saved so you can try again."
-              : "The provider has not confirmed the result yet. Your bag remains saved while the server waits for its verified payment notification."}
-        </p>
-        {!finished && <button type="button" onClick={() => window.location.reload()} className="mb-4 rounded border border-[#DBD5C7] px-5 py-3 text-[10px] font-semibold uppercase tracking-widest text-[#4A463F]">Check again</button>}
-        <button type="button" onClick={() => navigate(paid ? "home" : "cart")} className="inline-flex items-center gap-2 rounded bg-[#1A1815] px-7 py-3.5 text-[11px] font-medium uppercase tracking-widest text-white transition-colors hover:bg-[#2E2A24]">{paid ? "Continue shopping" : "Return to your bag"}</button>
-      </section>
     );
   }
 
@@ -3540,24 +3559,15 @@ function CheckoutPage() {
 
             <fieldset>
               <legend className={sectionTitle}>6. Payment</legend>
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                {([
-                  { id: "bkash", label: "bKash" },
-                  { id: "cod", label: "Cash on delivery" },
-                ] as const).map((option) => {
-                  const selected = paymentMethod === option.id;
-                  return <label key={option.id} className={`${choiceClass(selected)} items-center p-3`}>
-                    <input className="accent-[#A67C3D]" type="radio" name="payment" value={option.id} checked={selected} onChange={() => setPaymentMethod(option.id)} />
-                    <span className="text-xs font-medium text-[#1A1815]">{option.label}</span>
-                  </label>;
-                })}
-              </div>
-              <p className="mt-3 text-xs leading-5 text-[#8A8377]">{paymentMethod === "cod" ? "Pay in cash when your order arrives." : "You’ll continue to SSLCOMMERZ to complete your bKash payment securely."}</p>
+              <label className={`${choiceClass(true)} items-center p-3`}>
+                <input className="accent-[#A67C3D]" type="radio" name="payment" value="cod" checked readOnly />
+                <span className="text-xs font-medium text-[#1A1815]">Cash on delivery</span>
+              </label>
+              <p className="mt-3 text-xs leading-5 text-[#8A8377]">Pay in cash when your order arrives.</p>
             </fieldset>
 
             {checkoutError && <p role="alert" className="rounded border border-[#d7aaa0] bg-[#fff5f0] px-3 py-2 text-xs leading-5 text-[#8f493b]">{checkoutError}</p>}
-            <button type="submit" disabled={placingOrder} className="flex w-full items-center justify-center gap-2 rounded bg-[#1A1815] px-6 py-4 text-[11px] font-medium uppercase tracking-[0.15em] text-white transition-colors hover:bg-[#332D24] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A67C3D] focus-visible:ring-offset-2">{placingOrder ? "Preparing checkout…" : paymentMethod === "cod" ? "Place order" : "Continue to secure payment"} <span aria-hidden="true">—</span> {formatPrice(orderTotal)} <ArrowRight size={14} /></button>
-            <p className="text-center text-[11px] leading-5 text-[#8A8377]">Online payment is confirmed only after the provider validates the transaction with the backend.</p>
+            <button type="submit" disabled={placingOrder} className="flex w-full items-center justify-center gap-2 rounded bg-[#1A1815] px-6 py-4 text-[11px] font-medium uppercase tracking-[0.15em] text-white transition-colors hover:bg-[#332D24] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A67C3D] focus-visible:ring-offset-2">{placingOrder ? "Placing order…" : "Place order"} <span aria-hidden="true">—</span> {formatPrice(orderTotal)} <ArrowRight size={14} /></button>
           </div>
 
           <aside className="h-fit rounded-lg border border-[#DBD5C7] bg-white p-5 shadow-[0_12px_36px_rgba(70,54,29,0.06)] sm:p-6 lg:sticky lg:top-28" aria-labelledby="checkout-summary-heading">
@@ -4247,6 +4257,7 @@ function AccountAuthPage() {
   const [confirmationIssue, setConfirmationIssue] = useState(false);
   const [customerOrders, setCustomerOrders] = useState<CustomerOrder[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
+  const showOrdersLoading = useDelayedLoading(ordersLoading);
   const [ordersError, setOrdersError] = useState("");
   const [customerRequests, setCustomerRequests] = useState<CustomerCustomRequest[]>([]);
   const [requestsError, setRequestsError] = useState("");
@@ -4399,7 +4410,7 @@ function AccountAuthPage() {
         <div className="mt-8 rounded-xl border border-[#DBD5C7] bg-white p-6 sm:p-8">
           <h2 className="mb-5 text-xl font-light text-[#1A1815]" style={{ fontFamily: "'Fraunces', serif" }}>Your orders</h2>
           {ordersError && <p role="alert" className="mb-4 text-sm text-[#A33E34]">{ordersError}</p>}
-          {ordersLoading && <p className="text-sm text-[#8A8377]">Loading your orders…</p>}
+          {ordersLoading && showOrdersLoading && <div role="status" aria-label="Loading your orders" className="loading-content-enter space-y-3"><span className="sr-only">Loading your orders…</span>{Array.from({ length: 3 }, (_, index) => <div key={index} className="flex items-center justify-between gap-4 rounded-lg border border-[#eee9e0] p-4"><div className="flex-1"><LoadingSkeleton className="h-3 w-28" /><LoadingSkeleton className="mt-2 h-3 w-44 max-w-full" /></div><LoadingSkeleton className="h-8 w-20" /></div>)}</div>}
           {!ordersLoading && !ordersError && customerOrders.length === 0 && <p className="text-sm text-[#8A8377]">No orders yet.</p>}
           <div className="space-y-4">{customerOrders.map((order) => <article key={order.id} className="border-t border-[#eee9e0] pt-4 text-sm">
             <div className="flex flex-wrap items-baseline justify-between gap-2"><p className="font-medium text-[#1A1815]">Order CL-{order.order_number}</p><p className="text-xs text-[#8A8377]">{new Date(order.placed_at).toLocaleDateString("en-BD", { year: "numeric", month: "short", day: "numeric" })}</p></div>
@@ -4469,14 +4480,14 @@ function AccountAuthPage() {
 }
 
 function AppInner() {
-  const { currentPage } = useApp();
+  const { currentPage, navigationTransition } = useApp();
   const headerOffset = 96;
 
   return (
     <div className="min-h-screen bg-[#FFFFFF]">
       <Header />
       <SearchOverlay />
-      <main key={`${currentPage.name}:${currentPage.params?.id ?? currentPage.params?.category ?? ""}`} className={`mobile-nav-main storefront-page-enter ${currentPage.name === "home" ? "home-hero-main" : ""}`} style={{ paddingTop: headerOffset }}>
+      <main key={`${currentPage.name}:${currentPage.params?.id ?? currentPage.params?.category ?? ""}`} className={`mobile-nav-main storefront-page-enter storefront-page-enter--${navigationTransition} ${currentPage.name === "home" ? "home-hero-main" : ""}`} style={{ paddingTop: headerOffset }}>
         {currentPage.name === "home" && <HomePage />}
         {currentPage.name === "custom-request" && <CustomProductRequest />}
         {currentPage.name === "listing" && <ListingPage params={currentPage.params} />}

@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import AdminPanel from "../../components/admin/AdminPanel";
+import AdminGate from "../../components/admin/AdminGate";
 
 export const metadata: Metadata = {
   title: "Store admin | Cloud Lamps & Mirrors",
@@ -7,5 +7,5 @@ export const metadata: Metadata = {
 };
 
 export default function AdminPage() {
-  return <AdminPanel />;
+  return <AdminGate />;
 }
